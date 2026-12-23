@@ -27,3 +27,12 @@
 - **Cause:** `server/app.js:65-78` fetched all leads and then looped over each lead with `leads.map(...)`, executing two separate queries per row (`SELECT name FROM users WHERE id = ?` and `SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?`). For 300 leads with half assigned, that ran 452 queries (~4.5 s at 10 ms/query). Additionally, `notes(lead_id)` and `leads(created_at)` had no indexes.
 - **Fix:** Replaced the N+1 loop with a single SQL query using `LEFT JOIN users` and a grouped `LEFT JOIN` subquery on `notes` to compute `owner_name` and `notes_count` in one round trip. Added migration `004_indexes.sql` with indexes on `notes(lead_id)` and `leads(created_at)`. Added `test/leads-performance.test.js`, which asserts `GET /api/leads` runs at most 2 queries (`currentUser` + leads query) for 300 leads and verifies `owner_name` and `notes_count` values.
 - **Remaining limits:** `GET /api/leads` is still unpaginated. With tens of thousands of leads, response payload size and rendering time in the browser would become the next bottleneck.
+
+## 4. Sales manager can see leads belonging to the Accounts team
+
+- **How it was found:** Checking `server/lib/access.js` and auditing every route in `server/app.js` that reads or modifies leads.
+- **Cause:**
+  1. `server/lib/access.js:6` returned `{ where: '1 = 1', params: [] }` for both `admin` and `manager`, contradicting its own documented rule that managers only see their own team's leads.
+  2. `GET /api/leads/:id` and `POST /api/leads/:id/notes` in `server/app.js` only checked `requireUser` and fetched leads strictly by `id` without applying `leadScope(req.user)`, allowing any signed-in user to read or comment on any lead by ID (IDOR).
+- **Fix:** Updated `leadScope` so `manager` is scoped to `leads.team = ?` (`user.team`). Applied `leadScope(req.user)` to both `GET /api/leads/:id` and `POST /api/leads/:id/notes`, returning `404` when a lead does not exist or is outside the caller's scope. Added `test/access.test.js` covering admin, sales manager, accounts manager, member, and unauthenticated access across all three endpoints.
+- **Remaining limits:** Authentication still trusts the raw `x-user-id` header because the app has no login system (per `README.md`), so real authentication/sessions would be required before production exposure. `GET /api/users` and `GET /api/stats` also remain unauthenticated.
